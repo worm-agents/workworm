@@ -71,9 +71,16 @@ STATUSES = {
     "interview": "Entrevista agendada",
     "offer": "Propuesta recibida",
     "rejected": "Rechazada",
+    "hired": "Contratado",
+    "no_response": "Sin respuesta",
+    "withdrawn": "Retiraste la postulación",
+    "offer_declined": "Rechazaste la propuesta",
     "failed": "Envío fallido",
 }
-PIPELINE = ("applied", "conversation", "action_needed", "interview", "offer", "rejected")
+PIPELINE = ("applied", "conversation", "action_needed", "interview", "offer", "rejected",
+            "hired", "no_response", "withdrawn", "offer_declined")
+# Cerradas: el pipeline las muestra pero el agente no las toca (sin seguimientos, tracking de mail, postulaciones ni pestañas).
+CLOSED = ("rejected", "hired", "no_response", "withdrawn", "offer_declined")
 LEGACY_STATUS = {"selected": "new", "draft": "new", "sent": "applied", "replied": "conversation", "no_email": "new"}
 # Every platform the radar reads from: how offers arrive and how the agent applies.
 SOURCES = {
@@ -122,21 +129,48 @@ def config() -> dict:
     return copy.deepcopy(_CONFIG_CACHE["value"])
 
 
+_REAL_CONFIG = config
+
+
+def _config_ro() -> dict:
+    """El mismo config, sin copiar: solo para leer (nunca modificarlo). 2026-12-10: config() copia 150 KB y lo
+    llamaban miles de veces por clic (technologies → scoring) y por ciclo (eligible_location): era el lag del tablero."""
+    if globals()["config"] is not _REAL_CONFIG:  # un test reemplazó config(): usar lo que devuelve
+        return globals()["config"]()
+    path = CONFIG_PATH if CONFIG_PATH.exists() else EXAMPLE_CONFIG_PATH
+    key = (str(path), path.stat().st_mtime_ns)
+    if _CONFIG_CACHE.get("key") != key:
+        config()
+    return _CONFIG_CACHE["value"]
+
+
+_SCORING_CACHE: dict = {}
+
+
 def scoring() -> dict:
-    """Searched roles, skill weights and technologies from config.json → scoring, normalized."""
-    s = config().get("scoring", {})
+    """Searched roles, skill weights and technologies from config.json → scoring, normalized. Cached per config."""
+    path = CONFIG_PATH if CONFIG_PATH.exists() else EXAMPLE_CONFIG_PATH
+    key = (str(path), path.stat().st_mtime_ns)
+    if globals()["config"] is not _REAL_CONFIG:
+        key = None  # config() reemplazado (tests): sin caché
+    elif _SCORING_CACHE.get("key") == key:
+        return _SCORING_CACHE["value"]
+    s = _config_ro().get("scoring", {})
 
     def terms(key: str, default) -> tuple[str, ...]:
         return tuple(normalize(t) for t in s.get(key, default))
-    return {"role_terms": terms("role_terms", ROLE_TERMS), "main_titles": terms("main_titles", MAIN_TITLES),
+    value = {"role_terms": terms("role_terms", ROLE_TERMS), "main_titles": terms("main_titles", MAIN_TITLES),
             "senior_terms": terms("senior_terms", SENIOR_TERMS), "technologies": terms("technologies", TECH),
             "skills": {normalize(k): v for k, v in s.get("skills", SKILLS).items()},
             "bonus": {normalize(k): v for k, v in s.get("bonus", BONUS).items()}}
+    if key:
+        _SCORING_CACHE.update(key=key, value=value)
+    return value
 
 
 def home() -> dict:
     """Where the candidate lives (config.json → home): country name, places, region and blocked locations."""
-    h = {**HOME, **config().get("home", {})}
+    h = {**HOME, **_config_ro().get("home", {})}
     for key in ("places", "region_terms", "blocked_locations"):
         h[key] = [normalize(x) for x in h[key]]
     h["places"] = list(dict.fromkeys([normalize(h["country"]), *h["places"]]))
@@ -153,7 +187,7 @@ def at_home(location: str) -> bool:
 
 def _local_tz():
     try:
-        return ZoneInfo(config().get("home", {}).get("timezone") or HOME["timezone"])
+        return ZoneInfo(_config_ro().get("home", {}).get("timezone") or HOME["timezone"])
     except Exception:
         return datetime.now().astimezone().tzinfo
 
@@ -375,6 +409,11 @@ def eligible_location(job: dict) -> bool:
         return True
     location = normalize(job.get("location", ""))
     h = home()
+    if job.get("source") in ("greenhouse", "lever", "ashby", "workday", "smartrecruiters"):
+        # Picante companies (exclusions.onsite_ok_companies): Jero goes onsite or relocates for them (2026-12-03).
+        company = normalize(job.get("company", ""))
+        if any(normalize(n) and normalize(n) in company for n in _config_ro().get("exclusions", {}).get("onsite_ok_companies", [])):
+            return True
     if job.get("source") in ("himalayas", "remotive", "jobicy", "remoteok", "weworkremotely"):
         # Remote boards state explicit country restrictions; accept only ones that include the home country.
         return at_home(location) or any(x in location for x in (*h["region_terms"], "americas", "worldwide",
@@ -486,7 +525,52 @@ def set_url(job_id: int, url: str) -> None:
 
 def personal(key: str, default=""):
     """Datos propios del usuario (links de su pantalla, reglas, cuentas): config.json → personal, que no se publica."""
-    return config().get("personal", {}).get(key, default)
+    return _config_ro().get("personal", {}).get(key, default)
+
+
+
+WORKDAY_TERMS = ["software engineer", "full stack", "data engineer", "machine learning", "AI engineer"]
+
+
+def fetch_workday(board: dict, session: requests.Session) -> list[dict]:
+    """Workday career sites (Fortune 500): public CXS search, a few role terms, list only (title and place)."""
+    import time
+    tenant, wd, site = board["tenant"], board["wd"], board["site"]
+    base = f"https://{tenant}.{wd}.myworkdayjobs.com"
+    found = {}
+    for term in WORKDAY_TERMS:
+        response = session.post(f"{base}/wday/cxs/{tenant}/{site}/jobs", timeout=25,
+                                json={"appliedFacets": {}, "limit": 20, "offset": 0, "searchText": term})
+        if response.status_code == 429:
+            time.sleep(8)
+            break
+        response.raise_for_status()
+        for x in response.json().get("jobPostings", []):
+            path = x.get("externalPath", "")
+            if not path:
+                continue
+            found[path] = {"source": "workday", "external_id": f"{tenant}:{path}", "title": x["title"],
+                           "company": board["name"], "location": x.get("locationsText", ""),
+                           "remote": "", "url": f"{base}/en-US/{site}{path}", "description": x["title"],
+                           "posted_at": x.get("postedOn", "")}
+            # 2026-12-09: sin descripción el puntaje no pasaba de 53 y nunca se postulaba (Chevron Buenos Aires).
+            # Solo para las que pasan rol y ubicación: el detalle trae descripción y ubicación reales.
+            job_ = found[path]
+            if target_role(job_) and eligible_location(job_):
+                try:
+                    detail = session.get(f"{base}/wday/cxs/{tenant}/{site}{path}", timeout=25,
+                                         headers={"Accept": "application/json"})
+                    if detail.ok:
+                        info = detail.json().get("jobPostingInfo", {})
+                        job_["description"] = clean_html(info.get("jobDescription", "")) or x["title"]
+                        job_["location"] = info.get("location") or job_["location"]
+                        if info.get("remoteType"):
+                            job_["remote"] = "remote" if "remote" in info["remoteType"].lower() else ""
+                    time.sleep(0.4)
+                except Exception:
+                    pass
+        time.sleep(0.6)
+    return list(found.values())
 
 
 def fetch_board(board: dict, session: requests.Session) -> list[dict]:
@@ -523,6 +607,23 @@ def fetch_board(board: dict, session: requests.Session) -> list[dict]:
                  "remote": "remote" if x.get("isRemote") else "", "url": x.get("jobUrl") or x.get("applyUrl", ""),
                  "description": x.get("descriptionPlain") or clean_html(x.get("descriptionHtml", "")),
                  "posted_at": x.get("publishedAt", "")} for x in entries if x.get("isListed", True)]
+    if provider == "workday":
+        return fetch_workday(board, session)
+    if provider == "smartrecruiters":
+        found = []
+        for term in WORKDAY_TERMS[:3]:
+            response = session.get(f"https://api.smartrecruiters.com/v1/companies/{token}/postings",
+                                   params={"q": term, "limit": 50}, timeout=25)
+            response.raise_for_status()
+            for x in response.json().get("content", []):
+                loc = x.get("location") or {}
+                found.append({"source": "smartrecruiters", "external_id": f"{token}:{x['id']}", "title": x["name"],
+                              "company": board["name"],
+                              "location": ", ".join(filter(None, [loc.get("city", ""), loc.get("country", "")])),
+                              "remote": "remote" if loc.get("remote") else "",
+                              "url": f"https://jobs.smartrecruiters.com/{token}/{x['id']}",
+                              "description": x["name"], "posted_at": x.get("releasedDate", "")})
+        return list({j["external_id"]: j for j in found}.values())
     raise ValueError(f"Proveedor desconocido: {provider}")
 
 
@@ -1175,13 +1276,31 @@ def fetch_linkedin_alerts(service, cfg: dict) -> list[dict]:
     return results
 
 
+
+def _boards_this_cycle(boards: list[dict], per_cycle: int = 40) -> list[dict]:
+    """Greenhouse/Lever/Ashby every cycle; Workday and SmartRecruiters in rotation (per_cycle per run) to stay light."""
+    import json as _json
+    light = [b for b in boards if b["provider"] not in ("workday", "smartrecruiters")]
+    heavy = [b for b in boards if b["provider"] in ("workday", "smartrecruiters")]
+    if not heavy:
+        return light
+    cursor_file = Path(__file__).parent / "data" / "workday_cursor.json"
+    try:
+        start = int(_json.loads(cursor_file.read_text())["i"]) % len(heavy)
+    except Exception:
+        start = 0
+    chosen = [heavy[(start + k) % len(heavy)] for k in range(min(per_cycle, len(heavy)))]
+    cursor_file.write_text(_json.dumps({"i": (start + per_cycle) % len(heavy)}))
+    return light + chosen
+
+
 def collect() -> dict:
     cfg = config()
     started = now()
     jobs, errors = [], []
     session = requests.Session()
     session.headers["User-Agent"] = USER_AGENT
-    for board in cfg.get("boards", []):
+    for board in _boards_this_cycle(cfg.get("boards", [])):
         try:
             fetched = fetch_board(board, session)
             if board.get("top"):
@@ -1360,9 +1479,19 @@ def ago(value: str) -> str:
     return "hace 1 día" if days == 1 else f"hace {days} días"
 
 
+_TECH_RE: dict = {}
+
+
 def technologies(text: str) -> list[str]:
+    """2026-12-10: filtro por subcadena antes de la regex (mismo resultado; antes 100 s por clic en el tablero)."""
     body = " " + normalize(text) + " "
-    return [t for t in scoring()["technologies"] if re.search(rf"(?<![a-z0-9]){re.escape(t)}(?![a-z0-9])", body)]
+    out = []
+    for t in scoring()["technologies"]:
+        if t in body:
+            rx = _TECH_RE.get(t) or _TECH_RE.setdefault(t, re.compile(rf"(?<![a-z0-9]){re.escape(t)}(?![a-z0-9])"))
+            if rx.search(body):
+                out.append(t)
+    return out
 
 
 def modality(job: dict) -> str:

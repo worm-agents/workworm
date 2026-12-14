@@ -118,7 +118,7 @@ def cohorts() -> list[dict]:
         c["con acuse"] += "auto_ack" in kinds
         c["con respuesta"] += bool(kinds & set(RESPONSE_KINDS)) and "rejection" not in kinds
         c["rechazos"] += "rejection" in kinds or a["status"] == "rejected"
-        c["entrevistas"] += bool(a["interview_at"]) or a["status"] in ("interview", "offer") or bool(
+        c["entrevistas"] += bool(a["interview_at"]) or a["status"] in ("interview", "offer", "hired", "offer_declined") or bool(
             kinds & {"interview_proposed", "interview_confirmed"})
     return [{"semana": w, **c} for w, c in sorted(weeks.items())]
 

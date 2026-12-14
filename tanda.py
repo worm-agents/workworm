@@ -26,6 +26,7 @@ import time
 from datetime import datetime, timezone
 
 import agent
+import vigencia
 import radar
 
 HEARTBEAT = radar.ROOT / "data" / "tanda.on"
@@ -87,6 +88,9 @@ def candidates() -> list[dict]:
     for j in attention:
         note = j.get("note") or ""
         if agent.attention_kind(j) == "finish" and not VIDEO.search(note):
+            # Jero 09/12: «la tanda tiene que tener postulaciones que sigan de pie». Lo vencido o cerrado sale solo.
+            if not vigencia.still_standing(j, look=False)[0]:  # sin red: el tablero lo llama seguido; _fill mira el aviso
+                continue
             out.append({"job_id": j["id"], "mode": "start" if START_MODE.search(note) else "submit",
                         "url": "", "instruction": ""})
     for q in agent.recruiter_forms():
@@ -158,6 +162,7 @@ def start() -> int:
     touch()
     with agent.connect() as db:
         agent.log_event(db, None, "tanda_start", f"{len([r for r in rows() if r['state'] in OPEN_STATES])} en la cola")
+    agent.dashboard_first()
     subprocess.run(["systemctl", "--user", "start", "workworm-tanda.service"], capture_output=True)
     return added
 
@@ -337,6 +342,29 @@ def _tab_url(tab_ids: list[str]) -> tuple[str, str]:
     return "", ""
 
 
+ATS_HOSTS = ("lever.co", "greenhouse.io", "ashbyhq.com", "workable.com", "smartrecruiters.com", "bamboohr.com",
+             "teamtailor.com", "breezy.hr", "recruitee.com", "myworkdayjobs.com", "jobvite.com", "careerplug.com")
+
+
+def form_tabs(info: dict, known: list[str]) -> list[str]:
+    """Pestañas abiertas con el formulario de esta empresa en un ATS que no están en `known`. Si el agente terminó en una
+    pestaña que ya existía, la tanda tiene que entregar esa (y ponerle la etiqueta y el CV), no la del portal de origen."""
+    import urllib.request
+    slug = re.sub(r"[^a-z0-9]", "", (info.get("company") or "").lower())
+    if len(slug) < 3:
+        return []
+    try:
+        pages = json.load(urllib.request.urlopen(f"http://127.0.0.1:{agent.ASSIST_PORT}/json/list", timeout=5))
+    except Exception:
+        return []
+    out = []
+    for p in pages:
+        url = (p.get("url") or "").lower()
+        if p.get("type") == "page" and p["id"] not in known and any(h in url for h in ATS_HOSTS)                 and slug in re.sub(r"[^a-z0-9]", "", url):
+            out.append(p["id"])
+    return out
+
+
 def _fill(job: dict, cfg: dict) -> None:
     """Llena (o sigue llenando) el formulario. A diferencia de assist_form:
     - si en el último paso no hay captcha ni verificación, ENVÍA el agente (Jero 20/11: «por qué me lo pidió, si pudo
@@ -346,10 +374,11 @@ def _fill(job: dict, cfg: dict) -> None:
     - usa autopilot.tanda_model (sonnet por defecto): con haiku quedaban campos y casillas vacías (JPMorgan, AirTM, Humana)."""
     job_id = job["job_id"]
     info = radar.job(job_id)
-    if job["state"] == "queued" and agent._dead_link(job.get("url") or info["url"]):  # Jero 25/11: un 404 de Lever en la tanda
-        radar.set_status(job_id, "skipped", "El aviso ya no existe (404): sale de la tanda solo")
-        _set(job_id, state="skipped", detail="El aviso ya no existe (404)")
-        return
+    if job["state"] == "queued":  # Jero 25/11 (404 de Lever) y 09/12: solo lo que sigue de pie
+        ok, why = vigencia.still_standing({**info, "url": job.get("url") or info["url"]})
+        if not ok:
+            _set(job_id, state="skipped", detail="Vencida: " + why)
+            return
     _set(job_id, state="filling", detail="El agente está llenando el formulario")
     with agent.connect() as db:
         app_row = db.execute("SELECT body, cv_path FROM applications WHERE job_id=?", (job_id,)).fetchone()
@@ -359,15 +388,15 @@ def _fill(job: dict, cfg: dict) -> None:
     cv_path = agent.fresh_cv(info, cfg)  # el CV con el titular del rol, nunca uno viejo «Full Stack» (Jero 25/11)
     old_tabs = json.loads(job.get("tabs") or "[]")
     tab_url, tab_title = _tab_url(old_tabs) if job["state"] == "checked" else ("", "")
-    where = (f"YA HAY UNA PESTAÑA ABIERTA con esta postulación (URL: {tab_url} · título: {tab_title}). Seleccionala con "
+    where = (f"YA HAY UNA PESTAÑA ABIERTA con esta postulación (URL: {agent.guard.untrusted('url de la pestaña', tab_url, 300)} · título: {agent.guard.untrusted('título de la pestaña', tab_title, 200)}). Seleccionala con "
              "browser_tabs y SEGUÍ DESDE DONDE ESTÁ: el candidato acaba de resolver ahí una verificación o un captcha. "
              "No abras otra pestaña ni vuelvas a empezar.\n" if tab_url else
              f"Abrí {job.get('url') or info['url']} en una PESTAÑA NUEVA (no toques ni cierres las otras) y pulsá "
              "«Apply/Postularme»; si te lleva a la web de la empresa, seguí ahí.\n")
     prompt = (
         f"Postulá a esta oferta en nombre de {cfg['candidate_name']} usando el navegador.\n"
-        f"Oferta: {info['title']} — {info['company']}\nCV para subir (ruta absoluta): {cv_path}\n" + where +
-        (f"Es un formulario que mandó el reclutador por mail: {job['instruction']}\n" if job.get("instruction") else "") +
+        f"Oferta: {agent.third_party(info['title'])} — {agent.third_party(info['company'])}\nCV para subir (ruta absoluta): {cv_path}\n" + where +
+        (f"Es un formulario que mandó el reclutador por mail: {agent.guard.untrusted('instrucción del mail', job['instruction'], 600)}\n" if job.get("instruction") else "") +
         f"Carta de presentación:\n{letter}\n\nTexto del CV:\n{agent.cv_texts(cfg).get(cv['id'], '')}\n\n"
         "Completá TODOS los campos y pasos: obligatorios y opcionales, listas, radios, casillas de consentimiento de la "
         "postulación (privacidad, términos, avisos por SMS o mail sobre esta postulación: marcalas, el candidato las acepta), "
@@ -388,10 +417,12 @@ def _fill(job: dict, cfg: dict) -> None:
         "- Antes de devolver ready, confirmá que el CV quedó ADJUNTO (el nombre del archivo o «Success» junto al campo).\n"
         "- Si un captcha o verificación aparece ANTES de terminar (al abrir, en el primer paso, al tocar Next), frená ahí "
         "sin resolverlo, dejá esa pestaña en ese punto y devolvé outcome=verification.\n"
-        "- Si no se puede (el aviso cerró, pide crear una cuenta con contraseña, falta un dato que el perfil no tiene), "
+        "- Si el sitio pide iniciar sesión o crear cuenta y ofrece «Continuar / Registrarse con Google», usalo con la cuenta "
+        "de Google ya abierta en este Chrome (aceptá los permisos básicos) y seguí: no es motivo para frenar (Jero 30/11).\n"
+        "- Si no se puede (el aviso cerró, pide crear una cuenta con contraseña y no ofrece Google, falta un dato que el perfil no tiene), "
         "devolvé outcome=failed y decí por qué.\n"
         "No cierres el navegador ni la pestaña del formulario. En detail: qué quedó cargado y qué falta, corto."
-        + agent.FORM_FACTS + agent.personal_form_rules())
+        + agent.FORM_FACTS + agent.personal_form_rules() + agent.PAGE_TRUST.format(field="detail"))
     before = set(agent.open_tab_ids())
     config = radar.ROOT / "data" / "mcp_assist.json"
     config.write_text(json.dumps({"mcpServers": {"playwright": {"command": "npx", "args": [
@@ -406,6 +437,14 @@ def _fill(job: dict, cfg: dict) -> None:
     except Exception as exc:  # el worker no se cae por un formulario
         result = {"outcome": "failed", "detail": f"{type(exc).__name__}: {exc}"}
     tabs = [t for t in agent.open_tab_ids() if t not in before] or [t for t in old_tabs if t in agent.open_tab_ids()]
+    # el agente puede seguir en una pestaña que ya estaba abierta (Airtm 26/11); si abrió una nueva con el formulario,
+    # se entrega solo esa y no las viejas del mismo aviso (Metabase 26/11: quedaban tres pestañas iguales)
+    if not set(form_tabs(info, [])) & set(tabs):
+        tabs = form_tabs(info, tabs) + tabs
+    # Pestañas que otro abrió mientras el agente llenaba (logins del tablero, otras rutinas) no son de este aviso
+    # (Metabase 30/11 se quedó con los logins de Assurant, Gupy y BairesDev): si hay pestaña del ATS, solo esa.
+    if ft := form_tabs(info, []):
+        tabs = [t for t in tabs if t in ft] or ft
     outcome, detail = result["outcome"], result.get("detail", "")[:1500]
     if outcome == "sent":
         with agent.connect() as db:
@@ -501,12 +540,32 @@ def _watch_once(seen_challenge: dict) -> None:
         job_id = r["job_id"]
         if target not in open_ids or job_id in done:
             continue
-        if r["state"] == "ready":  # entregada a Jero: no se toca la página, solo se mira la URL y el título
+        if r["state"] == "ready":  # entregada a Jero: no se escribe nada en la página salvo el CV que el sitio borró
             info = tabs_now[target]
             if SENT_URL.search(info.get("url", "")) or SENT_TITLE.search(info.get("title", "")):
                 touch()
                 sent(job_id)
                 done.add(job_id)
+                continue
+            try:
+                state = page_eval(target, PAGE_JS)
+            except Exception:
+                continue
+            if not isinstance(state, dict):
+                continue
+            if state.get("success"):  # JobScore y otros muestran el «gracias» sin cambiar URL ni título (Salt Ai 30/11)
+                touch()
+                sent(job_id)
+                done.add(job_id)
+            elif state.get("verifyError") and state.get("cv_missing"):
+                # Lever, al fallar la verificación del captcha, recarga el formulario sin el CV (Jero 30/11: «siempre
+                # me borra el attachment»): se vuelve a adjuntar solo y Jero solo tiene que enviar otra vez.
+                try:
+                    if attach_cv(target, job_cv_path(job_id, radar.config())):
+                        with agent.connect() as db:
+                            agent.log_event(db, job_id, "tanda_cv", "El sitio borró el CV tras el captcha: readjuntado")
+                except Exception:
+                    pass
             continue
         try:
             state = page_eval(target, PAGE_JS)

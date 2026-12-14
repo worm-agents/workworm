@@ -13,6 +13,14 @@ import llm
 import radar
 from radar import normalize
 
+try:  # wraps third-party text (the posting) as data; without that module the text goes in as is
+    import guard as _guard
+    _untrusted = _guard.untrusted
+except (ImportError, AttributeError):
+    def _untrusted(label: str, text: str, limit: int | None = None) -> str:
+        text = text or ""
+        return text[:limit] if limit else text
+
 OUT = radar.ROOT / "data" / "cv_tailored"
 DEFAULTS = {
     "enabled": True,
@@ -20,6 +28,7 @@ DEFAULTS = {
     "tailor_experience": True,
     "tailor_headline": True,
     "add_missing_skills": True,
+    "review": True,  # second pass by a clean-context reviewer (review.py) before guard()
     "max_added_skills": 6,
     "missing_in_cover_letter": True,
     "rules": ("Adaptá el CV al aviso usando sus mismas palabras cuando describan algo que realmente hice. "
@@ -133,7 +142,11 @@ def complete_coverage(content: dict, facts: dict, job: dict | None, cfg: dict, l
     text = " ".join([content.get("headline") or "", content["summary"]]
                     + [f"{x['label']} {x['value']}" for x in content["skills"]]
                     + [b for r in content["roles"] for b in r["bullets"]] + facts.get("projects", []))
-    missing = sorted(offer_terms(job, cfg) - set(radar.technologies(text)))
+    return add_terms(content, sorted(offer_terms(job, cfg) - set(radar.technologies(text))), language)
+
+
+def add_terms(content: dict, missing: list[str], language: str) -> list[str]:
+    """Put each technology (a radar term) into the skills line that fits it. Returns the display names added."""
     added = []
     for term in missing:
         name = DISPLAY.get(term, term.title() if len(term) > 3 else term.upper())
@@ -178,8 +191,12 @@ def profile_technologies(cfg: dict) -> set[str]:
 # ---------- reading the Word CV ----------
 
 def _is_list(p) -> bool:
+    """Viñeta: numeración directa o un estilo de lista. 2026-12-11: el CV usa «List Bullet» sin numPr y el tailor no
+    veía ninguna viñeta, así que habilidades, experiencia y proyectos salían siempre como en el original."""
     ppr = p._p.pPr
-    return ppr is not None and ppr.numPr is not None
+    if ppr is not None and ppr.numPr is not None:
+        return True
+    return bool(p.style is not None and (p.style.name or "").lower().startswith("list"))
 
 
 def _is_heading(p) -> bool:
@@ -240,6 +257,45 @@ def base_facts(parsed: dict) -> dict:
                       for r in parsed["roles"]]}
 
 
+# ---------- catálogo de proyectos ----------
+
+PROJECT_NOTES = ("Romeo no es un proyecto fuerte: ponelo solo si el aviso es de agentes conversacionales, WhatsApp o "
+                 "asistentes personales (Jero, 2026-12-11).")
+HIDDEN_PROJECTS = ("workworm", "tarsis", "negocios sin web")  # bots de postulaciones y de mensajes en frío: no se muestran
+URL_RE = re.compile(r"(?:https?://)?(?:github\.com/Jeluva/[\w.-]+|[\w-]+\.(?:vercel\.app|workers\.dev|me|app|dev)\b[\w/.-]*)")
+
+
+def project_catalog(cfg: dict) -> list[dict]:
+    """Todos los proyectos propios de profile.md («Proyectos propios»): nombre, texto y link. 2026-12-11: el CV traía
+    fijos 4 (Romeo siempre primero) y ahora se eligen por aviso entre todos."""
+    path = radar.ROOT / cfg.get("profile_path", "profile.md")
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    out, inside = [], False
+    hidden = tuple(normalize(h) for h in (cfg.get("tailoring") or {}).get("hide_projects", HIDDEN_PROJECTS))
+    for line in lines:
+        if line.startswith("- "):
+            inside = "proyectos propios" in normalize(line)
+            continue
+        m = re.match(r"^  - (?!<!--)(.+)$", line)
+        if not (inside and m):
+            continue
+        text = m.group(1).strip()
+        name = re.split(r"\s*\(|:|,", text, maxsplit=1)[0].strip()
+        if not name or any(h in normalize(name) for h in hidden):
+            continue
+        url = next(iter(URL_RE.findall(text)), "")
+        out.append({"name": name, "text": text, "url": url.replace("https://", "").replace("http://", "")})
+    return out
+
+
+def project_line(item: dict, stack: str, line: str) -> dict:
+    line = URL_RE.sub("", line).strip().rstrip(".").strip()
+    return {"name": item["name"], "stack": stack.strip(), "line": line + "." + (f" {item['url']}" if item["url"] else "")}
+
+
 # ---------- asking Claude ----------
 
 SCHEMA = {
@@ -250,13 +306,17 @@ SCHEMA = {
             "label": {"type": "string"}, "value": {"type": "string"}}, "required": ["label", "value"]}},
         "roles": {"type": "array", "items": {"type": "object", "properties": {
             "bullets": {"type": "array", "items": {"type": "string"}}}, "required": ["bullets"]}},
-        "project_order": {"type": "array", "items": {"type": "integer"},
-                          "description": "Índices de los proyectos (empezando en 0) del más al menos relevante para la oferta"},
+        "projects": {"type": "array", "items": {"type": "object", "properties": {
+            "index": {"type": "integer", "description": "Índice del proyecto en CATÁLOGO DE PROYECTOS"},
+            "stack": {"type": "string", "description": "Tecnologías del proyecto, solo las que figuran en su línea del catálogo"},
+            "line": {"type": "string", "description": "Qué es y qué logra, una oración en el idioma del CV, sin el link"}},
+            "required": ["index", "stack", "line"]},
+            "description": "Los 4 proyectos del catálogo más relevantes para esta oferta, del más al menos relevante"},
         "missing": {"type": "array", "items": {"type": "string"},
                     "description": "Tecnologías o requisitos del aviso que no figuran en la experiencia del CV"},
         "cover_letter": {"type": "string"},
     },
-    "required": ["summary", "skills", "roles", "project_order", "missing", "cover_letter"],
+    "required": ["summary", "skills", "roles", "projects", "missing", "cover_letter"],
 }
 
 
@@ -266,7 +326,9 @@ def ask_claude(job: dict, facts: dict, cfg: dict, language: str, as_email: bool,
     roles = "\n".join(f"[{i}] {r['header']}\n" + "\n".join(f"  - {b}" for b in r["bullets"])
                       for i, r in enumerate(facts["roles"]))
     skills = "\n".join(f"- {x['label']}: {x['value']}" for x in facts["skills"])
-    projects = "\n".join(f"[{i}] {p}" for i, p in enumerate(facts.get("projects", [])))
+    catalog = facts.get("catalog") or []
+    projects = "\n".join(f"[{i}] {p['text']}" for i, p in enumerate(catalog))
+    notes = (cfg.get("tailoring") or {}).get("project_notes", PROJECT_NOTES)
     niche = (
         f"\nTITULAR Y NICHO: el titular del CV será «{headline}» (lo pone el código; no lo devuelvas). El CV tiene que "
         "reflejar lo que busca esta oferta, no un perfil genérico.\n"
@@ -276,8 +338,13 @@ def ask_claude(job: dict, facts: dict, cfg: dict, language: str, as_email: bool,
         + (((cfg.get("tailoring") or {}).get("niche_facts") or "").strip() + "\n") +
         "- Viñetas: dentro de cada rol, poné primero las que más pesan para el nicho. Habilidades: poné primero la línea de "
         "la categoría del nicho y dentro de cada línea lo más relevante primero.\n"
-        "- project_order: ordená los proyectos con los del nicho primero; devolvé todos los índices sin repetir.\n"
     ) if headline else ""
+    niche += ("\nPROYECTOS: elegí del CATÁLOGO los 4 que más le sirven a esta oferta (stack, dominio y tipo de puesto), "
+              "del más al menos relevante. Con relevancia parecida, preferí los sustanciales (startup, app publicada, demo, "
+              "premio, muchos tests) a las CLIs de práctica. Para cada uno: stack con las tecnologías de su línea que más "
+              "le importan al aviso (máximo 4) y una oración corta (máximo 18 palabras) con lo que hace, solo con hechos de "
+              f"su línea, escrita en {'inglés' if language == 'en' else 'español'} aunque el catálogo esté en otro idioma. "
+              f"{notes}\n")
     prompt = (
         "Adaptá mi CV a esta oferta y escribí la carta de presentación.\n\n"
         "REGLAS DURAS (se verifican automáticamente y lo que las viole se descarta):\n"
@@ -285,15 +352,19 @@ def ask_claude(job: dict, facts: dict, cfg: dict, language: str, as_email: bool,
            "con el vocabulario del aviso y sumá las tecnologías y tareas que pide, atribuidas al rol real donde sean "
            "creíbles" + (f" ({s['experience_hint']})" if s.get("experience_hint") else "") + ". Orientá todo al puesto: nada de "
            "listar todo lo que hice, solo lo que le sirve a esta oferta. No inventes cifras, empresas ni fechas. "
-           "Mantené la cantidad de roles y no agregues viñetas.\n" if s.get("allow_job_technologies") else
+           "Mantené la cantidad de roles y no agregues viñetas. Cada viñeta, como mucho tan larga como la original "
+           "(el CV tiene que seguir entrando en una página).\n" if s.get("allow_job_technologies") else
            "1. Resumen y viñetas de experiencia: solo hechos que ya están en el CV. Podés reescribirlos, reordenarlos y usar "
            "el vocabulario del aviso, pero NO agregues tecnologías, herramientas ni tareas que no figuren en esa misma viñeta "
            "o en el CV. Mantené la cantidad de roles y no agregues viñetas.\n")
-        + ("2. Habilidades técnicas: agregá TODAS las tecnologías que pide el aviso y no figuran (sin tope; otras que "
+        + ("2. Habilidades técnicas: dejá SOLO las categorías y tecnologías que sirven para este puesto, con las del aviso "
+           "primero. Sacá las de otras ramas aunque las maneje (por ejemplo TypeScript, React o frontend para un puesto de "
+           "cloud o de datos): esas pueden quedar en la experiencia donde las usé, no en habilidades. Agregá TODAS las "
+           "tecnologías que pide el aviso y no figuran (sin tope; otras que "
            f"no pida el aviso, máximo {s['max_added_skills']}), ubicándolas en la categoría que corresponda o en una línea nueva "
-           "«Otras tecnologías» / «Other technologies». Conservá todas las categorías y valores existentes, reordenados "
-           "por relevancia.\n" if s["add_missing_skills"] else
-           "2. Habilidades técnicas: solo reordená; no agregues tecnologías nuevas.\n")
+           "«Otras tecnologías» / «Other technologies». Podés renombrar categorías para que hablen el idioma del puesto.\n" 
+           if s["add_missing_skills"] else
+           "2. Habilidades técnicas: dejá solo las que sirven para este puesto, reordenadas; no agregues tecnologías nuevas.\n")
         + ("" if s["tailor_summary"] else "3. Devolvé el resumen exactamente igual.\n")
         + ("" if s["tailor_experience"] else "4. Devolvé las viñetas exactamente iguales.\n")
         + niche + f"\nREGLAS DE ESTILO DEL CV:\n{s['rules']}\n\n"
@@ -301,9 +372,9 @@ def ask_claude(job: dict, facts: dict, cfg: dict, language: str, as_email: bool,
         f"{s['cover_letter_rules']}"
         + ("" if s["missing_in_cover_letter"] else "\nNo menciones en la carta las tecnologías que no tengo.")
         + f"\n\nIdioma de todo el contenido: {'inglés' if language == 'en' else 'español'}.\n\n"
-        f"=== MI CV ===\nRESUMEN:\n{facts['summary']}\n\nHABILIDADES:\n{skills}\n\nEXPERIENCIA:\n{roles}\n\nPROYECTOS:\n{projects}\n\n"
+        f"=== MI CV ===\nRESUMEN:\n{facts['summary']}\n\nHABILIDADES:\n{skills}\n\nEXPERIENCIA:\n{roles}\n\nCATÁLOGO DE PROYECTOS:\n{projects}\n\n"
         f"=== OFERTA ===\nCargo: {job['title']}\nEmpresa: {job['company']}\nUbicación: {job['location']}\n\n"
-        f"{(job.get('description') or '')[:12000]}")
+        + _untrusted("oferta", job.get("description") or "", 12000))
     return llm.ask(agent.system_prompt(cfg), prompt, SCHEMA, model=cfg["autopilot"].get("model", "sonnet"))
 
 
@@ -347,6 +418,11 @@ def guard(facts: dict, proposal: dict, cfg: dict, job: dict | None = None) -> tu
             # Bullets may be reordered, so a violation reverts the whole role to its original wording.
             reverted.append(f"{base['header'][:40]}: mencionaba {', '.join(sorted(extra))}; se dejaron las viñetas originales")
             new = base["bullets"]
+        # 2026-12-11: con las viñetas de nuevo en juego (ver _is_list) salían el doble de largas y el CV pasaba a 2 páginas.
+        limit = max(int(sum(map(len, base["bullets"])) * 1.2), 150 * len(base["bullets"]) // 2)
+        if new is not base["bullets"] and sum(map(len, new)) > limit:
+            reverted.append(f"{base['header'][:40]}: las viñetas quedaban más largas que las originales; se dejaron las originales")
+            new = base["bullets"]
         roles.append({"bullets": new})
 
     # Skills: keep every original item, allow up to N new ones.
@@ -373,21 +449,28 @@ def guard(facts: dict, proposal: dict, cfg: dict, job: dict | None = None) -> tu
                 added.append(item)
         if keep:
             skills.append({"label": x["label"].strip(), "value": ", ".join(keep)})
-    present = {normalize(i) for x in skills for i in split_items(x["value"])}
-    for x in facts["skills"]:  # anything Claude dropped goes back in its original line
-        lost = [i for i in split_items(x["value"]) if normalize(i) not in present]
-        if lost:
-            line = next((y for y in skills if normalize(y["label"]) == normalize(x["label"])), None)
-            if line:
-                line["value"] += ", " + ", ".join(lost)
-            else:
-                skills.append({"label": x["label"], "value": ", ".join(lost)})
-    order = proposal.get("project_order") or []
-    n_proj = len(facts.get("projects", []))
-    if sorted(order) != list(range(n_proj)):
-        order = list(range(n_proj))  # not a clean permutation: keep the original order
+    # Jero 2026-12-10: las habilidades de otras ramas se sacan a propósito (quedan en la experiencia), así que lo que
+    # Claude no devuelve ya no se repone. Si dejó la sección vacía, se vuelve a la original.
+    if not skills:
+        skills = [dict(x) for x in facts["skills"]]
+    catalog, chosen, seen = facts.get("catalog") or [], [], set()
+    for x in proposal.get("projects") or []:
+        i = x.get("index")
+        if not isinstance(i, int) or not 0 <= i < len(catalog) or i in seen:
+            continue
+        item = catalog[i]
+        known_item = set(radar.technologies(item["text"]))
+        stack = ", ".join(t for t in split_items(x.get("stack", "")) if not set(radar.technologies(t)) - known_item)
+        line = (x.get("line") or "").strip()
+        if not stack or not line or set(radar.technologies(line)) - known_item - known:
+            reverted.append(f"Proyecto {item['name']}: nombraba tecnologías que no tiene; se descartó")
+            continue
+        seen.add(i)
+        chosen.append(project_line(item, stack, line))
+    if len(chosen) < 2:
+        chosen = []  # sin una elección usable quedan los del CV original
     return {"headline": headline, "summary": summary, "skills": skills, "roles": roles,
-            "project_order": order}, added, reverted
+            "projects": chosen[:4]}, added, reverted
 
 
 # ---------- writing the Word CV and the PDF ----------
@@ -434,14 +517,23 @@ def write_docx(source: Path, content: dict, target: Path) -> None:
         for p, text in zip(role["bullets"], new["bullets"]):
             _set_text(p, text)
     projects = parse(document)["projects"]
-    order = content.get("project_order") or []
-    if projects and sorted(order) == list(range(len(projects))) and order != sorted(order):
-        anchor = projects[0]._p.getprevious()  # the PROJECTS heading
-        elements = [projects[i]._p for i in order]
-        for el in elements:
-            el.getparent().remove(el)
-        for el in reversed(elements):
+    if projects and content.get("projects"):
+        template, anchor = projects[0]._p, projects[0]._p.getprevious()  # anchor: the PROJECTS heading
+        for p in projects:
+            p._p.getparent().remove(p._p)
+        for item in reversed(content["projects"]):
+            el = copy.deepcopy(template)
             anchor.addnext(el)
+            para = docx.text.paragraph.Paragraph(el, anchor.getparent())
+            runs = para.runs
+            runs[0].text = item["name"]
+            if len(runs) >= 3:
+                runs[1].text = f" ({item['stack']}): "
+                runs[2].text = item["line"]
+                for r in runs[3:]:
+                    r._r.getparent().remove(r._r)
+            else:
+                runs[0].text = f"{item['name']} ({item['stack']}): {item['line']}"
     drop = min(content.get("drop_projects", 0), max(len(projects) - 2, 0))  # always keep 2 projects
     for p in (parse(document)["projects"][-drop:] if drop else []):  # least relevant ones are last
         p._p.getparent().remove(p._p)
@@ -524,8 +616,18 @@ def build(job: dict, cv: dict, cfg: dict, language: str, as_email: bool, folder:
     import docx
     source = Path(cv["docx"])
     facts = base_facts(parse(docx.Document(str(source))))
+    facts["catalog"] = project_catalog(cfg)
     headline = role_title(job) if settings(cfg)["tailor_headline"] else None
     proposal = ask_claude(job, facts, cfg, language, as_email, headline)
+    review_info = None
+    if settings(cfg).get("review", True):
+        try:  # a failing reviewer never fails the build: the unreviewed content goes on
+            import review
+            edits = review.review(job, facts, proposal, cfg, language)
+            proposal, applied, rejected = review.apply_edits(proposal, edits["edits"], job, cfg, facts)
+            review_info = {"applied": applied, "rejected": rejected, "notes": edits.get("notes", "")}
+        except Exception as exc:
+            review_info = {"applied": [], "rejected": [], "error": str(exc)[:200]}
     content, added, reverted = guard(facts, proposal, cfg, job)
     if settings(cfg).get("allow_job_technologies") and settings(cfg)["add_missing_skills"]:
         added += complete_coverage(content, facts, job, cfg, language)
@@ -536,14 +638,38 @@ def build(job: dict, cv: dict, cfg: dict, language: str, as_email: bool, folder:
     write_docx(source, content, docx_out)
     to_pdf(docx_out, pdf_out)
     base_pages = page_count(Path(cv["path"])) or 1
-    pages = page_count(pdf_out)
-    if pages and pages > base_pages:  # same length as the original CV, never a page that spills 3 lines
-        for step in shrink_steps(content, added, job, facts):
+
+    def fit():  # same length as the original CV, never a page that spills 3 lines
+        pages = page_count(pdf_out)
+        if pages and pages > base_pages:
+            for step in shrink_steps(content, added, job, facts):
+                write_docx(source, content, docx_out)
+                to_pdf(docx_out, pdf_out)
+                reverted.append(f"Para no pasar de {base_pages} página(s): sin {step}")
+                if (page_count(pdf_out) or 0) <= base_pages:
+                    break
+    fit()
+    ats = None
+    try:
+        import review
+        contact = review.contact_from_docx(source)
+        ats = review.ats_check(pdf_out, content, job, cfg, contact=contact, max_pages=base_pages)
+        if ats["missing"] and settings(cfg)["add_missing_skills"]:  # the posting's stack must be in the PDF: re-add, rebuild once
+            asked = list(ats["missing"])
+            added += add_terms(content, asked, language)
+            dedupe_skills(content["skills"])
             write_docx(source, content, docx_out)
             to_pdf(docx_out, pdf_out)
-            reverted.append(f"Para no pasar de {base_pages} página(s): sin {step}")
-            if (page_count(pdf_out) or 0) <= base_pages:
-                break
+            fit()
+            ats = {**review.ats_check(pdf_out, content, job, cfg, contact=contact, max_pages=base_pages), "rebuilt": True}
+            lost = [t for t in asked if t in ats["missing"]]  # re-added by the ATS pass, gone again after shrinking
+            if lost:
+                ats["removed_by_shrink"] = lost
+                reverted.append(f"ATS: términos que se re-agregaron y el ajuste de página volvió a quitar: {', '.join(lost)}")
+        reverted.extend(f"ATS: {p}" for p in ats["problems"])
+    except Exception as exc:  # pymupdf missing or unreadable PDF: the CV is still fine
+        ats = {"ok": None, "problems": [], "error": str(exc)[:200]}
     return {"pdf": pdf_out, "docx": docx_out, "added": added, "reverted": reverted,
             "missing": proposal["missing"], "cover_letter": proposal["cover_letter"].strip(),
-            "summary": content["summary"], "base_summary": facts["summary"], "headline": content["headline"]}
+            "summary": content["summary"], "base_summary": facts["summary"], "headline": content["headline"],
+            "ats": ats, "review": review_info}

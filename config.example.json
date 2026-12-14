@@ -181,7 +181,11 @@
     "browser_headless": false,
     "check_every_hours": 4,
     "auto_assist": false,
-    "hold_minutes": 180
+    "hold_minutes": 180,
+    "followup_max": 2,
+    "followup_gap_days": 10,
+    "stale_after_days": 60,
+    "followup_personalized": true
   },
   "collect_every_hours": 4,
   "enrich_per_run": 60,
@@ -236,6 +240,22 @@
   "remote_boards": {
     "enabled": true
   },
+  "research": {
+    "ttl_days": 30
+  },
+  "salary": {
+    "_comentario": "Pretension en USD bruto por mes segun el cargo, por subcadena (gana la mas larga). Ejemplo: {\"data engineer\": 2000}. Vacio = se usa profile.md.",
+    "by_role": {}
+  },
+  "interview": {
+    "enabled": true,
+    "per_cycle": 3
+  },
+  "upskill": {
+    "enabled": true,
+    "every_days": 7,
+    "build_projects": true
+  },
   "tailoring": {
     "enabled": true,
     "tailor_summary": true,
@@ -245,7 +265,8 @@
     "missing_in_cover_letter": true,
     "rules": "Adaptá el CV al aviso usando sus mismas palabras cuando describan algo que realmente hice. Reordená viñetas y habilidades para que lo más relevante quede primero. Nunca inventes logros, cifras, empresas, fechas ni responsabilidades.",
     "cover_letter_rules": "Carta breve (4 a 7 oraciones), concreta y sin frases infladas. Mencioná 2 o 3 coincidencias reales entre el aviso y mi experiencia. Las tecnologías que pide el aviso y no están en mi experiencia nombralas como tecnologías que manejo o con las que estoy trabajando, nunca como experiencia laboral ni con años de uso. No te disculpes ni señales carencias: no menciones requisitos que no cumplo (seniority, industria, años), salvo nombrar las tecnologías faltantes así.",
-    "experience_hint": ""
+    "experience_hint": "",
+    "review": true
   },
   "language": {
     "mode": "auto",
@@ -330,6 +351,10 @@
   "gmail_accounts": {
     "main": "tu.correo@gmail.com",
     "alerts": "tu.correo@gmail.com"
+  },
+  "scheduling": {
+    "auto_send": false,
+    "availability_note": "~/Vault/Docs/Disponibilidad de Jero.md"
   },
   "branding": {
     "name": "WorkWorm",

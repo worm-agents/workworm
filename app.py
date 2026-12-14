@@ -152,9 +152,10 @@ ORDERS = {
     "title_asc": "Cargo: A-Z",
 }
 LANE_LABEL = {"applied": "CV enviado", "conversation": "Conversación", "action_needed": "Tu atención",
-              "interview": "Entrevista", "offer": "Propuesta", "rejected": "Rechazada"}
+              "interview": "Entrevista", "offer": "Propuesta", "rejected": "Rechazada", "hired": "Contratado",
+              "no_response": "Sin respuesta", "withdrawn": "Retiraste", "offer_declined": "Rechazaste"}
 LANE_ICON = {"applied": "[TX]", "conversation": "[IO]", "action_needed": "[!!]", "interview": "[>>]", "offer": "[$$]",
-             "rejected": "[XX]"}
+             "rejected": "[XX]", "hired": "[OK]", "no_response": "[..]", "withdrawn": "[<-]", "offer_declined": "[--]"}
 
 
 def gmail():
@@ -248,7 +249,9 @@ def last_cycle() -> dict:
         return {}
 
 
-@st.fragment(run_every="3s")
+# 2026-12-10, Jero: «corre lento, como si hubiese input lag». Cada refresco re-recorre la página entera (15 mil nodos) y la
+# pestaña se comía un núcleo de los dos de la VM. Rápido solo mientras corre un ciclo; si no, cada 20 s.
+@st.fragment(run_every="3s" if agent.running() else "20s")
 def control_panel():
     """One-line status bar: what the agent is doing, next run, run/stop and the autopilot switch."""
     current = radar.config()
@@ -329,13 +332,75 @@ if _sched["state"] in ("missing", "moved", "disabled"):
 attention =[j for j in all_jobs if j["status"] == "action_needed"]
 manual_jobs = [j for j in all_jobs if j["status"] == "manual"]
 if attention:
-    st.warning(f"[!!] {len(attention)} te necesitan: " + ", ".join(j['company'] or j['title'] for j in attention)
+    st.warning(f"[!!] {len(attention)} te necesitan: " + ", ".join(agent.md_escape(j['company'] or j['title']) for j in attention)
                + " → Pipeline")
 
 board, manual_tab, offers_tab, analytics, sources_tab, activity, settings = st.tabs(
     ["Pipeline", "Postular en LinkedIn", "Ofertas", "Analíticas", "Fuentes", "Actividad", "Configuración"])
 with settings:
     settings_general, tailoring_tab = st.tabs(["General", "CV, carta, idioma y exclusiones"])
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def job_insights(job_id: int, updated_at: str, _job: dict, _cfg: dict) -> dict:
+    """Sueldo (solo de la ficha en cache: nunca sale a la web al dibujar la página), ATS y notas del revisor del CV, paquete
+    de entrevista. Todo sale de lo que el agente ya guardó."""
+    out: dict = {"salary": None, "cv_check": None, "pack": None}
+    try:
+        import research
+        out["salary"] = research.salary_for(_job, _cfg)
+    except Exception:
+        pass
+    try:
+        with radar.connect() as db:
+            for kind, key in (("cv_check", "cv_check"), ("interview_pack", "pack")):
+                row = db.execute("SELECT detail FROM events WHERE job_id=? AND kind=? ORDER BY id DESC LIMIT 1",
+                                 (job_id, kind)).fetchone()
+                if row:
+                    out[key] = json.loads(row["detail"])
+    except Exception:
+        pass
+    return out
+
+
+def usd(n) -> str:
+    return f"USD {int(n):,}".replace(",", ".")
+
+
+def show_insights(j: dict, in_popover: bool) -> None:
+    """Bloques de información de una oferta: salario, chequeo del CV y paquete de entrevista (solo si existen)."""
+    info = job_insights(j["id"], j.get("updated_at") or "", j, cfg)
+    sal = info["salary"]
+    if sal and (sal["posted"] or sal["market"] or sal["expected"]):
+        lines = []
+        if sal["posted"]:
+            lines.append(f"Aviso: {usd(sal['posted']['min_usd'])} a {usd(sal['posted']['max_usd'])} por mes")
+        if sal["market"]:
+            lines.append(f"Mercado: {usd(sal['market']['min_usd'])} a {usd(sal['market']['max_usd'])} por mes "
+                         f"(confianza {sal['market']['confidence']})")
+        if sal["expected"]:
+            lines.append(f"Tu pretensión: {usd(sal['expected']['usd'])} por mes ({sal['expected']['basis']})")
+        st.markdown("**Salario** · " + sal["verdict"])
+        st.caption("  \n".join(lines))
+    check = info["cv_check"]
+    if check:
+        ats, rev = check.get("ats") or {}, check.get("review") or {}
+        state = {True: "sin problemas", False: "con problemas", None: "no se pudo leer"}.get(ats.get("ok"), "sin dato")
+        cov = f" · cobertura de tecnologías {round(ats['coverage'] * 100)}%" if ats.get("coverage") is not None else ""
+        st.markdown(f"**CV para esta oferta** · lectura ATS {state}{cov}")
+        for problem in ats.get("problems") or []:
+            st.caption("• " + problem)
+        if rev.get("notes"):
+            st.caption("Revisor: " + rev["notes"])
+        if rev.get("applied") or rev.get("rejected"):
+            st.caption(f"Cambios del revisor: {rev.get('applied', 0)} aplicados, {rev.get('rejected', 0)} rechazados")
+    pack = info["pack"]
+    if pack and pack.get("path") and Path(pack["path"]).exists():
+        if in_popover:  # un expander no puede ir dentro de otro (la oferta de «Ofertas» ya es uno)
+            with st.expander("Preparación de la entrevista", expanded=False):
+                st.markdown(Path(pack["path"]).read_text(encoding="utf-8"))
+        else:
+            st.caption(f"Preparación de la entrevista: {Path(pack['path']).name} (Analíticas → Preparación de entrevistas)")
 
 
 def bot_toggle(j: dict, key: str = "bot") -> None:
@@ -357,7 +422,8 @@ with board:
         st.caption("> El agente no responde a ningún reclutador: sigue los correos y actualiza los estados. "
                    "Se cambia en Configuración → Piloto automático.")
     # 2026-11-20, Jero: tanda de captchas. El agente llena, él solo resuelve el captcha y envía (tanda.py).
-    @st.fragment(run_every="5s")
+    import tanda as _tanda_mod
+    @st.fragment(run_every="5s" if _tanda_mod.active() else "30s")  # 2026-12-10: rápido solo con la tanda corriendo
     def tanda_panel():
         import tanda
         importlib.reload(tanda)
@@ -399,12 +465,12 @@ with board:
                  or (x["state"] == "failed" and x["tabs"] not in ("", "[]") and tanda.tab_info(x["tabs"]))]
         for r in cards:
             box = st.container(border=True)
-            box.markdown(f"**{r['company']}** · {r['title']} — {labels[r['state']]}")
+            box.markdown(f"**{agent.md_escape(r['company'])}** · {agent.md_escape(r['title'])} — {labels[r['state']]}")
             where = tanda.tab_info(r["tabs"])
             if where:
-                box.caption(f"Pestaña: {where}")
+                box.caption(f"Pestaña: {agent.md_escape(where)}")
             if r["detail"]:
-                box.caption(r["detail"][:400])
+                box.caption(agent.md_escape(r["detail"][:400]))
             b1, b2, b3, b4 = box.columns(4)
             if b1.button("Ver pestaña", key=f"tanda-show-{r['job_id']}", width="stretch"):
                 tanda.show(r["job_id"])
@@ -432,17 +498,17 @@ with board:
                 st.rerun()
         rest = [x for x in items if x["state"] in ("checked", "filling", "queued")]
         if rest:
-            st.caption("Después: " + " · ".join(f"{x['company']} ({labels[x['state']]})" for x in rest[:12])
+            st.caption("Después: " + " · ".join(f"{agent.md_escape(x['company'])} ({labels[x['state']]})" for x in rest[:12])
                        + (f" y {len(rest) - 12} más" if len(rest) > 12 else ""))
         failed = [x for x in items if x["state"] == "failed" and x not in cards]
         if failed:
             st.caption(f"No salieron en la tanda ({len(failed)}, sin pestaña abierta; vuelven en la próxima): "
-                       + " · ".join(f"{x['company']}" for x in failed))
+                       + " · ".join(agent.md_escape(x['company']) for x in failed))
 
     tanda_panel()
     creating = agent.accounts_pending()
     if creating:  # Jero 23/11: «hice clic en crear las cuentas, tampoco pareció hacer nada» → progreso visible
-        names = [(radar.job(i) or {}).get("company") or "?" for i in creating]
+        names = [agent.md_escape((radar.job(i) or {}).get("company") or "?") for i in creating]
         st.info(f"Creando cuentas en el Chrome de la VM, de a una (4 a 8 min cada una): ahora **{names[0]}**"
                 + (f"; después {', '.join(names[1:6])}{'…' if len(names) > 6 else ''}" if len(names) > 1 else "")
                 + ". El resultado de cada una queda acá, en su tarjeta, y la oferta vuelve a la cola sola (el mail de pendientes está apagado desde el 19/11).")
@@ -475,12 +541,12 @@ with board:
         for j in attention_jobs:
             kind = agent.attention_kind(j)
             box = st.container(border=True)
-            box.markdown(f"**{j['title']}** · {j['company'] or 'Empresa sin dato'} <span class='tag'>"
+            box.markdown(f"**{agent.md_escape(j['title'])}** · {agent.md_escape(j['company'] or 'Empresa sin dato')} <span class='tag'>"
                          + {"account": "NECESITA CUENTA", "form": "FORMULARIO SIN ENVIAR",
                             "finish": "TERMINALO VOS"}.get(kind, "MENSAJE DE RECLUTADOR")
                          + "</span>", unsafe_allow_html=True)
             if kind == "finish":
-                box.markdown(f"**Por qué:** {j.get('note') or ''}")
+                box.markdown(f"**Por qué:** {agent.md_escape(j.get('note') or '')}")
                 box.caption("El agente ya preparó todo: abrí la oferta, subí este CV, pegá la carta, resolvé la verificación "
                             "y enviala. Después tocá «Ya me postulé» y el agente sigue la conversación por correo.")
                 with radar.connect() as db:
@@ -510,7 +576,7 @@ with board:
                         st.code(app_row["body"].split("\n\nRespuestas del formulario:")[0], language=None, wrap_lines=True)
                 continue
             if kind == "account":
-                box.markdown(f"**Qué necesita:** {(j.get('note') or '').removeprefix('CUENTA:').strip()}")
+                box.markdown(f"**Qué necesita:** {agent.md_escape((j.get('note') or '').removeprefix('CUENTA:').strip())}")
                 if j.get("login_url") and j.get("login_google"):
                     box.caption(f"Se abre directo en la página de login: tocá «Continuar con Google» → {cfg['candidate_email']}, "
                                 "cerrá la ventana y «Listo, reintentar».")
@@ -540,7 +606,7 @@ with board:
                     radar.set_status(j["id"], "discarded")
                     st.rerun()
                 continue
-            box.markdown(f"**Qué necesita:** {j.get('note') or 'ver detalle'}")
+            box.markdown(f"**Qué necesita:** {agent.md_escape(j.get('note') or 'ver detalle')}")
             if kind == "reply":
                 inbound = [m for m in radar.thread(j["id"]) if m["direction"] == "in"]
                 if inbound:
@@ -590,7 +656,7 @@ with board:
         st.info("> SIN POSTULACIONES TODAVÍA. Con el piloto activo, el agente postula por correo o formulario; "
                 "las de LinkedIn aparecen acá cuando marcás «Ya me postulé».")
     counts = {status: sum(1 for j in pipeline_jobs if j["status"] == status) for status in radar.PIPELINE}
-    priority = ("action_needed", "interview", "offer", "conversation", "applied", "rejected")
+    priority = ("action_needed", "interview", "offer", "conversation", "applied", "rejected", "hired", "no_response")
     default = next((st_ for st_ in priority if counts[st_]), "applied")
     stage = st.segmented_control("Etapa", list(radar.PIPELINE), default=default, key="stage",
                                  format_func=lambda s_: f"{LANE_ICON[s_]} {LANE_LABEL[s_].upper()} · {counts[s_]}",
@@ -605,10 +671,10 @@ with board:
     for j in items:
         row = st.container(key=f"row-{j['id']}")
         c1, c2, c3, c4 = row.columns([5, 3, 1.6, 0.9], vertical_alignment="center")
-        c1.markdown(f"<div class='row-main'>▸ <b>{j['company'] or 'Empresa sin dato'}</b> — {j['title']}</div>",
+        c1.markdown(f"<div class='row-main'>▸ <b>{agent.md_escape(j['company'] or 'Empresa sin dato')}</b> — {agent.md_escape(j['title'])}</div>",
                     unsafe_allow_html=True)
         tags = [{"email": "MAIL", "form": "FORM", "manual": "MANUAL", "inbound": "TE ESCRIBIERON"}.get(j.get("channel"), "")]
-        if stage != "rejected" and agent.conversation_muted(cfg, j):
+        if stage not in radar.CLOSED and agent.conversation_muted(cfg, j):
             tags.append("BOT CALLADO")
         if j.get("interview_at"):
             tags.append(f"ENTREVISTA {local(j['interview_at'], '%d/%m %H:%M')}")
@@ -628,9 +694,9 @@ with board:
         c3.markdown(f"<div class='row-time'>{radar.ago(j.get('last_inbound_at') or j.get('sent_at') or j['updated_at'])}</div>",
                     unsafe_allow_html=True)
         with c4.popover("···", width="stretch"):
-            st.markdown(f"**{j['title']}** · {j['company']}  \nCV: {j.get('cv_file') or '—'} · Para: {j.get('recipient') or '—'}")
+            st.markdown(f"**{agent.md_escape(j['title'])}** · {agent.md_escape(j['company'])}  \nCV: {agent.md_escape(j.get('cv_file') or '—')} · Para: {agent.md_escape(j.get('recipient') or '—')}")
             if j.get("note"):
-                st.caption(j["note"])
+                st.caption(agent.md_escape(j["note"]))
             b1, b2 = st.columns(2)
             b1.link_button("Oferta", j["url"], width="stretch")
             if j.get("thread_id"):
@@ -643,13 +709,20 @@ with board:
             if j.get("added_skills"):
                 st.caption("Agregadas a habilidades: " + j["added_skills"])
             bot_toggle(j)
+            show_insights(j, True)
             st.divider()
             for msg in radar.thread(j["id"]):
                 who = "> YO" if msg["direction"] == "out" else f"< {msg['sender']}"
-                st.markdown(f"**{who}** · {local(msg['at'])} · _{msg['kind']}_  \n{msg['summary']}")
+                st.markdown(f"**{who}** · {local(msg['at'])} · _{agent.md_escape(msg['kind'])}_  \n{agent.md_escape(msg['summary'])}")
                 with st.expander("Texto"):
                     st.text(msg["body"][:3000])
             st.divider()
+            q1, q2, q3 = st.columns(3)
+            for col, (st_key, text) in zip((q1, q2, q3), (("hired", "Me contrataron"), ("withdrawn", "Retiré la postulación"),
+                                                          ("offer_declined", "Rechacé la propuesta"))):
+                if stage != st_key and col.button(text, key=f"close-{st_key}-{j['id']}", width="stretch"):
+                    radar.set_status(j["id"], st_key, "Marcada a mano")
+                    st.rerun()
             target = st.selectbox("Mover a", list(radar.PIPELINE), index=radar.PIPELINE.index(stage),
                                   format_func=STATUSES.get, key=f"move-{j['id']}")
             if st.button("Mover", key=f"movebtn-{j['id']}") and target != stage:
@@ -657,7 +730,7 @@ with board:
                 st.rerun()
             if j["company"]:
                 if agent.banned_company(j["company"], cfg):
-                    st.caption(f"«{j['company']}» está baneada: no se postula a sus ofertas nuevas.")
+                    st.caption(f"«{agent.md_escape(j['company'])}» está baneada: no se postula a sus ofertas nuevas.")
                 elif st.button(f"Banear «{j['company']}»", key=f"pipe-ban-{j['id']}",
                                help="No postular nunca más a esta empresa. Esta conversación queda como está."):
                     ban(j["company"])
@@ -707,13 +780,16 @@ with manual_tab:
     shown = easy if view.startswith("Solicitud") else unchecked if view.startswith("Sin") else pending
     m_order = st.selectbox("Ordenar por", list(ORDERS), index=list(ORDERS).index("date_new"),
                            format_func=ORDERS.get, key="manual-order")
-    for job in radar.sort_jobs(shown, m_order):
+    # 2026-12-10: de a 25 (85 tarjetas eran 8.700 nodos y hacían lento todo el tablero)
+    limit = st.session_state.get("manual-limit", 25)
+    ordered = radar.sort_jobs(shown, m_order)
+    for job in ordered[:limit]:
         stamp = radar.job_timestamp(job)
         row = st.container(border=True)
         c1, c2, c3, c4 = row.columns([6, 1.3, 1.3, 1])
         tag = {"easy": "SOLICITUD SENCILLA", "unknown": "BOTÓN NO DETECTADO", "": "SIN REVISAR"}.get(job.get("linkedin_apply", ""), "")
-        c1.markdown(f"**{job['title']}** · {job['company'] or 'Empresa sin dato'} <span class='tag'>{tag}</span>  \n"
-                    f"<span class='card-meta'>{job['score']}/100 · {job['location'] or 'Sin ubicación'} · {radar.modality(job)}"
+        c1.markdown(f"**{agent.md_escape(job['title'])}** · {agent.md_escape(job['company'] or 'Empresa sin dato')} <span class='tag'>{tag}</span>  \n"
+                    f"<span class='card-meta'>{job['score']}/100 · {agent.md_escape(job['location'] or 'Sin ubicación')} · {radar.modality(job)}"
                     f" · publicada {radar.ago(datetime.fromtimestamp(stamp, timezone.utc).isoformat()) if stamp else 'sin fecha'}"
                     f" · {', '.join(radar.technologies(job['description'])[:6])}</span>", unsafe_allow_html=True)
         c2.link_button("Abrir en LinkedIn", job["url"], width="stretch")
@@ -737,7 +813,18 @@ with manual_tab:
                     st.rerun()
                 except ValueError as exc:
                     st.error(str(exc))
+    if len(ordered) > limit:
+        if st.button(f"Mostrar 25 más ({len(ordered) - limit} sin mostrar)", key="manual-more"):
+            st.session_state["manual-limit"] = limit + 25
+            st.rerun()
 
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def top_technologies(n: int, last_id: int) -> list:
+    """2026-12-10: se recalcula a lo sumo una vez por hora o cuando entran ofertas (antes, en cada clic)."""
+    rows = [j for j in radar.jobs() if len(j["description"]) > 200] if hasattr(radar, "jobs") else []
+    return Counter(t for j in rows for t in radar.technologies(j["description"])).most_common(15)
 
 # ---------------- Ofertas ----------------
 with offers_tab:
@@ -752,12 +839,13 @@ with offers_tab:
         with st.expander(header):
             stamp = radar.job_timestamp(job)
             date_text = datetime.fromtimestamp(stamp, timezone.utc).strftime("%d/%m/%Y") if stamp else "Sin dato"
-            st.markdown(f"**Fecha:** {date_text} · **Modalidad:** {radar.modality(job)} · **Ubicación:** {job['location'] or 'Sin dato'} "
+            st.markdown(f"**Fecha:** {date_text} · **Modalidad:** {radar.modality(job)} · **Ubicación:** {agent.md_escape(job['location'] or 'Sin dato')} "
                         f"· **Fuente:** {job['source']} · **Estado:** {STATUSES.get(job['status'], job['status'])}"
-                        + (f" · **Correo:** {job['contact_email']}" if job["contact_email"] else ""))
+                        + (f" · **Correo:** {agent.md_escape(job['contact_email'])}" if job["contact_email"] else ""))
             st.write(job["reasons"] or "Sin explicación disponible")
             if job.get("note"):
-                st.info(job["note"])
+                st.info(agent.md_escape(job["note"]))
+            show_insights(job, False)
             tech = radar.technologies(job["description"])
             if tech:
                 st.caption("Tecnologías: " + ", ".join(tech))
@@ -891,7 +979,7 @@ with analytics:
     st.subheader("Mercado: todas las ofertas encontradas")
     c1, c2, c3 = st.columns(3)
     described = [j for j in all_jobs if len(j["description"]) > 200]
-    meter(c1, "Tecnologías más pedidas", Counter(t for j in described for t in radar.technologies(j["description"])).most_common(15),
+    meter(c1, "Tecnologías más pedidas", top_technologies(len(described), max((j["id"] for j in described), default=0)),
           note="Solo ofertas con descripción")
     meter(c2, "Ofertas por estado", Counter(STATUSES.get(j["status"], j["status"]) for j in all_jobs).most_common())
     exits = radar.exit_reasons()
@@ -907,6 +995,22 @@ with analytics:
     meter(c3, "Ofertas por fuente", Counter(radar.SOURCES.get(j["source"], (j["source"],))[0] for j in all_jobs).most_common())
     meter(c3, "Ofertas por modalidad", Counter(radar.modality(j) for j in all_jobs).most_common())
     meter(c3, "Empresas con más ofertas", Counter(j["company"] for j in all_jobs if j["company"]).most_common(15))
+    st.divider()
+    st.subheader("Preparación de entrevistas y brechas")
+    packs = sorted((radar.ROOT / "data" / "interview").glob("*.md"), key=lambda f: f.stat().st_mtime, reverse=True)
+    with st.expander(f"Preparación de entrevistas · {len(packs)}"):
+        if not packs:
+            st.caption("> Todavía no hay paquetes: el agente arma uno solo cuando una oferta pasa a «Entrevista agendada».")
+        else:
+            chosen = st.selectbox("Paquete", packs, format_func=lambda f: f.stem, key="pack-choice")
+            st.markdown(chosen.read_text(encoding="utf-8"))
+    gaps_file = radar.ROOT / "data" / "upskill.md"
+    with st.expander("Brechas: tecnologías que piden y no figuran en tu perfil"):
+        if gaps_file.exists():
+            st.markdown(gaps_file.read_text(encoding="utf-8"))
+            st.caption(f"Actualizado {radar.ago(datetime.fromtimestamp(gaps_file.stat().st_mtime, timezone.utc).isoformat())}")
+        else:
+            st.caption("> El informe se arma una vez por semana en el ciclo del agente.")
 
 
 # ---------------- Personalización ----------------
@@ -1099,11 +1203,35 @@ with sources_tab:
 
 
 # ---------------- Actividad ----------------
+EVENT_LABELS = {"injection_suspected": "Texto sospechoso en un mail o aviso", "link_blocked": "Link de mail no abierto",
+                "cv_check": "Chequeo del CV (ATS y revisor)", "interview_pack": "Preparación de entrevista lista",
+                "interview_pack_error": "Falló la preparación de entrevista", "followup": "Seguimiento enviado"}
+
+
+def event_detail(e: dict) -> str:
+    if e["kind"] == "cv_check":
+        try:
+            data = json.loads(e["detail"])
+            ats, rev = data.get("ats") or {}, data.get("review") or {}
+            return (f"ATS {'ok' if ats.get('ok') else 'con problemas' if ats.get('ok') is False else 'sin lectura'}"
+                    + (f" · {'; '.join(ats['problems'])}" if ats.get("problems") else "")
+                    + (f" · Revisor: {rev['notes']}" if rev.get("notes") else ""))
+        except (ValueError, AttributeError, TypeError):
+            pass
+    if e["kind"] == "interview_pack":
+        try:
+            return "Archivo: " + Path(json.loads(e["detail"])["path"]).name
+        except (ValueError, KeyError, TypeError):
+            pass
+    return e["detail"]
+
+
 with activity:
     log = radar.events(300)
     if log:
         st.dataframe(pd.DataFrame([{"Cuándo": local(e["at"]), "Hace": radar.ago(e["at"]), "Empresa": e["company"] or "",
-                                    "Cargo": e["title"] or "", "Evento": e["kind"], "Detalle": e["detail"]} for e in log]),
+                                    "Cargo": e["title"] or "", "Evento": EVENT_LABELS.get(e["kind"], e["kind"]),
+                                    "Detalle": event_detail(e)} for e in log]),
                      hide_index=True, width="stretch", height=600)
     else:
         st.info("Sin actividad todavía.")
@@ -1116,7 +1244,7 @@ with settings_general:
         st.subheader("Piloto automático")
         with st.form("pilot"):
             enabled = st.toggle("Activo (postula, responde y hace seguimientos solo)", value=pilot["enabled"])
-            per_day = st.number_input("Máximo de postulaciones por día", 0, 50, pilot["max_applications_per_day"])
+            per_day = st.number_input("Máximo de postulaciones por día", 0, 500, pilot["max_applications_per_day"])
             followup = st.number_input("Días sin respuesta antes del seguimiento", 2, 30, pilot["followup_after_days"])
             ah = st.slider("Horario de postulaciones", 0, 24, tuple(pilot["apply_hours"]))
             rh = st.slider("Horario de respuestas", 0, 24, tuple(pilot["reply_hours"]))

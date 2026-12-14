@@ -1,6 +1,7 @@
 import tempfile
 import unittest
 import base64
+from datetime import datetime, timedelta, timezone
 from email import message_from_bytes
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -162,16 +163,25 @@ class TailorTests(unittest.TestCase):
         self.assertEqual(content["roles"][0]["bullets"][0], "Dashboards ejecutivos en Power BI.")
         self.assertEqual(reverted, [])
 
-    def test_missing_skills_go_only_to_skills_with_limit_and_originals_kept(self):
+    def test_missing_skills_go_only_to_skills_with_limit_and_off_role_dropped(self):
+        # Jero 2026-12-10: las habilidades de otras ramas se sacan (quedan en la experiencia); no se reponen.
         proposal = {"summary": self.FACTS["summary"], "roles": [{"bullets": self.FACTS["roles"][0]["bullets"]}],
                     "skills": [{"label": "Lenguajes", "value": "SQL (T-SQL, MySQL), Python, Scala"},
                                {"label": "Otras tecnologías", "value": "Databricks, Snowflake, dbt"}]}
         content, added, _ = tailor.guard(self.FACTS, proposal, self.CFG)
         self.assertEqual(added, ["Scala", "Databricks"])
         items = [i for x in content["skills"] for i in tailor.split_items(x["value"])]
-        for original in ("Python", "SQL (T-SQL, MySQL)", "Git", "Docker"):
-            self.assertIn(original, items)
+        for kept in ("Python", "SQL (T-SQL, MySQL)"):
+            self.assertIn(kept, items)
+        for dropped in ("Git", "Docker"):  # Claude no las devolvio: no vuelven
+            self.assertNotIn(dropped, items)
         self.assertNotIn("dbt", items)
+
+    def test_empty_skills_fall_back_to_original(self):
+        proposal = {"summary": self.FACTS["summary"], "roles": [{"bullets": self.FACTS["roles"][0]["bullets"]}],
+                    "skills": []}
+        content, _, _ = tailor.guard(self.FACTS, proposal, self.CFG)
+        self.assertEqual([x["label"] for x in content["skills"]], [x["label"] for x in self.FACTS["skills"]])
 
 
 class AgentTests(unittest.TestCase):
@@ -291,18 +301,24 @@ class AgentTests(unittest.TestCase):
         message = {"id": "in1", "threadId": "t1", "internalDate": "1790000000000",
                    "payload": {"mimeType": "text/plain", "headers": [
                        {"name": "From", "value": "Ana <cv@acme.com>"}, {"name": "Subject", "value": "Entrevista"},
-                       {"name": "Message-ID", "value": "<abc@acme.com>"}],
+                       {"name": "Message-ID", "value": "<abc@acme.com>"},
+                       {"name": "Authentication-Results", "value": "mx.google.com; dkim=pass header.i=@acme.com; spf=pass smtp.mailfrom=cv@acme.com"}],
                        "body": {"data": base64.urlsafe_b64encode("¿Podés el martes 15hs?".encode()).decode()}}}
         result = {"kind": "interview_proposed", "summary": "Proponen martes 15hs", "needs_human": False,
                   "needs_human_reason": "", "should_reply": True, "reply_body": "Perfecto, confirmo.",
-                  "interview_at": "2026-10-06T15:00:00-03:00", "interview_link": ""}
+                  "interview_at": "2026-10-06T15:00:00-03:00", "interview_link": "", "scheduling_only": True}
         report = {"inbound": 0, "replied": 0, "interviews": 0, "action_needed": 0, "errors": []}
         app = {**radar.job(job_id)}
         import lifeprime
+        from datetime import datetime
+        slot = (datetime(2026, 10, 6, 15, 0, tzinfo=agent.LOCAL_TZ), datetime(2026, 10, 6, 15, 45, tzinfo=agent.LOCAL_TZ))
         with (patch.object(agent.llm, "ask", return_value=result),
+              patch.object(agent.availability, "slots_or_reason", return_value=([slot], "")),
+              patch.object(agent.availability, "is_free", return_value=(True, "")),
               patch.object(lifeprime, "add_interview", return_value={"created": True, "already_existed": False,
                                                                      "event_id": "e1", "error": ""}) as calendar):
-            cfg = {**self.cfg, "lifeprime": {"enabled": True, "url": "https://example.org/mcp"}}
+            cfg = {**self.cfg, "lifeprime": {"enabled": True, "url": "https://example.org/mcp"},
+                   "scheduling": {"auto_send": True}}
             agent.handle_inbound(self.service, cfg, app, message, report)
         self.assertEqual(calendar.call_args.args[2], "2026-10-06T15:00:00-03:00")
         self.assertEqual(radar.job(job_id)["status"], "interview")
@@ -312,6 +328,55 @@ class AgentTests(unittest.TestCase):
         email = message_from_bytes(base64.urlsafe_b64decode(reply["raw"]))
         self.assertEqual(email["In-Reply-To"], "<abc@acme.com>")
         self.assertEqual(report["interviews"], 1)
+
+    def scheduling_case(self, headers, auto_send):
+        """Una consulta de horarios de cv@acme.com; devuelve (job_id, report) tras handle_inbound."""
+        job_id = self.add("1", "Python SQL ETL. Enviar CV a cv@acme.com")
+        with patch.object(agent.llm, "ask", return_value=self.decision()):
+            agent.apply(self.service, radar.job(job_id), self.cfg)
+        message = {"id": "in1", "threadId": "t1", "internalDate": "1790000000000",
+                   "payload": {"mimeType": "text/plain", "headers": [
+                       {"name": "From", "value": "Ana <cv@acme.com>"}, {"name": "Subject", "value": "Entrevista"},
+                       {"name": "Message-ID", "value": "<abc@acme.com>"}] + headers,
+                       "body": {"data": base64.urlsafe_b64encode("¿Qué horarios tenés?".encode()).decode()}}}
+        result = {"kind": "availability_request", "summary": "Piden horarios", "needs_human": False,
+                  "needs_human_reason": "", "should_reply": True, "reply_body": "Martes 10 hs ART.",
+                  "interview_at": "", "interview_link": "", "scheduling_only": True}
+        report = {"inbound": 0, "replied": 0, "interviews": 0, "action_needed": 0, "errors": []}
+        from datetime import datetime
+        slot = (datetime(2026, 10, 6, 10, 0, tzinfo=agent.LOCAL_TZ), datetime(2026, 10, 6, 10, 45, tzinfo=agent.LOCAL_TZ))
+        cfg = {**self.cfg, "scheduling": {"auto_send": auto_send}}
+        with (patch.object(agent.llm, "ask", return_value=result),
+              patch.object(agent.availability, "slots_or_reason", return_value=([slot], "")),
+              patch.object(agent, "_dead_link", return_value=False),
+              patch.object(agent, "DEBUG_LOG", Path(self.temp.name) / "debug.log")):
+            agent.handle_inbound(self.service, cfg, radar.job(job_id), message, report)
+        return job_id, report
+
+    AUTH_OK = [{"name": "Authentication-Results", "value": "mx.google.com; dkim=pass header.i=@acme.com"}]
+
+    def test_scheduling_reply_without_auto_send_stays_a_draft(self):
+        sends_before = self.msgs.send.call_count
+        job_id, report = self.scheduling_case(self.AUTH_OK, auto_send=False)
+        drafts = self.service.users.return_value.drafts.return_value.create
+        self.assertEqual(drafts.call_args.kwargs["body"]["message"]["threadId"], "t1")
+        self.assertEqual(report["replied"], 0)
+        self.assertEqual(radar.job(job_id)["status"], "action_needed")
+        self.assertEqual(report.get("drafted"), 1)
+        with radar.connect() as db:
+            self.assertTrue(db.execute("SELECT 1 FROM events WHERE kind='draft_created'").fetchone())
+
+    def test_verified_scheduling_reply_is_sent_with_auto_send(self):
+        job_id, report = self.scheduling_case(self.AUTH_OK, auto_send=True)
+        self.assertEqual(report["replied"], 1)
+        self.assertFalse(self.service.users.return_value.drafts.return_value.create.called)
+
+    def test_unverified_sender_gets_a_draft_even_if_scheduling(self):
+        job_id, report = self.scheduling_case([], auto_send=True)  # sin Authentication-Results
+        self.assertEqual(report["replied"], 0)
+        self.assertEqual(report.get("drafted"), 1)
+        with radar.connect() as db:
+            self.assertIn("autenticar", db.execute("SELECT detail FROM events WHERE kind='draft_created'").fetchone()[0])
 
     def test_linkedin_offers_wait_for_manual_application(self):
         with radar.connect() as db:
@@ -584,7 +649,7 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(radar.job(job_id)["bot_replies"], 0)
         self.assertEqual(len(self.recruiter_sends("cv@acme.com")), 1)  # only the application itself
 
-    def test_recruiter_who_writes_first_becomes_a_muted_conversation(self):
+    def test_recruiter_who_writes_first_becomes_a_drafted_conversation(self):
         first = self.mail("r1", "t9", "Laura Gómez <laura@talentco.com.ar>", "Oportunidad laboral: Data Engineer",
                           "Hola, vi tu perfil y tengo una búsqueda que te puede interesar.")
         self.msgs.list.return_value.execute.return_value = {"messages": [{"id": "r1", "threadId": "t9"}]}
@@ -596,9 +661,8 @@ class AgentTests(unittest.TestCase):
             agent.track(self.service, self.cfg, report)
         contact = next(j for j in radar.jobs("all") if j["source"] == "contact")
         self.assertEqual((contact["company"], contact["recipient"], contact["channel"], contact["bot_replies"]),
-                         ("Talentco", "laura@talentco.com.ar", "inbound", 0))
-        self.assertEqual(contact["status"], "conversation")
-        self.msgs.send.assert_not_called()
+                         ("Talentco", "laura@talentco.com.ar", "inbound", 1))  # 2026-12-11: borrador, no mudo
+        self.msgs.send.assert_not_called()  # sin postulación previa nunca sale solo: queda como borrador
 
     def test_bulk_and_platform_mail_does_not_open_a_conversation(self):
         alert = self.mail("a1", "t8", "LinkedIn <jobs-noreply@linkedin.com>", "Oportunidad laboral", "Nuevas ofertas")
@@ -618,7 +682,9 @@ class AgentTests(unittest.TestCase):
         with patch.object(agent.llm, "ask", return_value=self.decision()):
             agent.apply(self.service, radar.job(job_id), self.cfg)
         with radar.connect() as db:
-            db.execute("UPDATE applications SET sent_at='2026-01-01T00:00:00+00:00' WHERE job_id=?", (job_id,))
+            # 10 días: más de 60 pasaría a «Sin respuesta» (followup.step) en vez de recibir seguimiento
+            db.execute("UPDATE applications SET sent_at=? WHERE job_id=?",
+                       ((datetime.now(timezone.utc) - timedelta(days=10)).isoformat(), job_id))
         report = {"followups": 0}
         agent.followups(self.service, cfg, report)
         self.assertEqual(report["followups"], 0)
@@ -648,6 +714,8 @@ class GmailExpiryTests(unittest.TestCase):
                 self.assertIn("me@example.org", str(caught.exception))
                 with patch.object(agent, "LOCK", secrets / "agent.lock"), \
                      patch.object(agent, "PROGRESS", secrets / "progress.json"), \
+                     patch.object(radar, "DB_PATH", secrets / "radar.sqlite3"), \
+                     patch.object(agent.vigencia, "sweep", return_value=[]), \
                      patch.object(radar, "config", return_value={"autopilot": {}}), \
                      patch.object(agent, "collect_due", return_value=False), \
                      patch.object(agent, "missing_cvs", return_value=[]), \
@@ -856,6 +924,245 @@ class LocationRules2026Tests(unittest.TestCase):
         self.assertIn("fuera de CABA/GBA", self.block(location="Bristol", description="Hybrid, 3 days in office"))
         self.assertIn("residentes", self.block(location="Remote - US"))
         self.assertIn("permiso", self.block(location="Remote", description="Must be authorized to work in the US."))
+
+
+
+class AvailabilityTests(unittest.TestCase):
+    """Disponibilidad para entrevistas (reglas e eventos inyectados: sin red, sin Gmail ni calendario)."""
+
+    def setUp(self):
+        import availability
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        self.av = availability
+        self.zone = ZoneInfo("America/Argentina/Buenos_Aires")
+        self.now = datetime(2026, 12, 7, 8, 0, tzinfo=self.zone)  # lunes 07/12
+        self.rules = {
+            "zona": "America/Argentina/Buenos_Aires",
+            "entrevistas": {"dias": ["lun", "mar", "mie", "jue", "vie"], "desde": "09:00", "hasta": "18:00",
+                            "duracion_min": 45, "margen_min": 15, "aviso_minimo_horas": 20, "max_por_dia": 2},
+            "bloques_fijos": [{"dias": ["mar"], "desde": "17:00", "hasta": "18:30", "motivo": "cursada"}],
+            "fechas_bloqueadas": [{"desde": "2026-12-10", "hasta": "2026-12-11", "motivo": "viaje"}],
+            "todo_el_dia_bloquea": ["viaje", "surf"],
+            "antes_de_eventos": [{"titulo_contiene": ["UTN", "Final", "Recu", "Parcial"], "minutos": 120}],
+        }
+
+    def at(self, day, hour, minute=0):
+        from datetime import datetime
+        return datetime(2026, 12, day, hour, minute, tzinfo=self.zone)
+
+    def starts(self, slots, day):
+        return [f"{s:%H:%M}" for s, _ in slots if s.day == day]
+
+    def test_window_weekdays_and_notice(self):
+        slots = self.av.free_slots(10, now=self.now, rules=self.rules, events=[])
+        self.assertTrue(slots)
+        self.assertEqual({s.weekday() for s, _ in slots} & {5, 6}, set())  # sin fin de semana
+        self.assertTrue(all(s >= self.at(8, 4) for s, _ in slots))  # 20 h de aviso desde lun 08:00: martes 04:00 en adelante
+        self.assertEqual(self.starts(slots, 7), [])  # hoy no alcanza el aviso
+        tuesday = self.starts(slots, 8)
+        self.assertEqual(tuesday[0], "09:00")
+        self.assertEqual(int((slots[0][1] - slots[0][0]).total_seconds()), 45 * 60)
+        self.assertTrue(all(h <= "17:15" for h in tuesday))  # termina a las 18:00 como máximo
+
+    def test_fixed_block_and_blocked_dates(self):
+        slots = self.av.free_slots(10, now=self.now, rules=self.rules, events=[])
+        self.assertNotIn("16:30", self.starts(slots, 8))  # martes: bloque 17:00 a 18:30 con margen
+        self.assertEqual(self.starts(slots, 10), [])  # fecha bloqueada
+        self.assertEqual(self.starts(slots, 11), [])
+        self.assertIn("16:30", self.starts(slots, 9))  # el miércoles no hay bloque
+
+    def test_timed_event_blocks_with_margin(self):
+        events = [{"calendar": "ritzy", "start": "2026-12-09T11:00:00-03:00", "end": "2026-12-09T12:00:00-03:00", "title": "Daily"}]
+        starts = self.starts(self.av.free_slots(10, now=self.now, rules=self.rules, events=events), 9)
+        self.assertNotIn("10:30", starts)  # 10:30 a 11:15 pisa el margen de 15 min antes
+        self.assertNotIn("12:00", starts)  # y el de después
+        self.assertIn("12:30", starts)
+        self.assertIn("09:30", starts)  # 09:30 a 10:15 llega con margen
+
+    def test_all_day_events_block_only_by_title(self):
+        events = [{"calendar": "personal", "start": "2026-12-09", "end": "2026-12-10", "title": "Surf en Mar del Plata"},
+                  {"calendar": "personal", "start": "2026-12-08", "end": "2026-12-09", "title": "Cumpleaños de Ana"}]
+        slots = self.av.free_slots(10, now=self.now, rules=self.rules, events=events)
+        self.assertEqual(self.starts(slots, 9), [])  # «surf», sin importar mayúsculas
+        self.assertTrue(self.starts(slots, 8))  # el cumpleaños no bloquea
+        accent = {**self.rules, "todo_el_dia_bloquea": ["cumpleaños"]}
+        self.assertEqual(self.starts(self.av.free_slots(10, now=self.now, rules=accent, events=events), 8), [])
+        multi = [{"start": "2026-12-08", "end": "2026-12-10", "title": "VIAJE a Córdoba", "calendar": "personal"}]
+        slots = self.av.free_slots(10, now=self.now, rules=self.rules, events=multi)
+        self.assertEqual(self.starts(slots, 8) + self.starts(slots, 9), [])  # fin exclusivo: el 10 ya está bloqueado por fecha
+        self.assertEqual(self.starts(slots, 10), [])
+
+    def test_max_per_day_counts_interview_events(self):
+        events = [{"start": "2026-12-09T10:00:00-03:00", "end": "2026-12-09T10:45:00-03:00", "title": "Entrevista Acme", "calendar": "personal"},
+                  {"start": "2026-12-09T15:00:00-03:00", "end": "2026-12-09T15:45:00-03:00", "title": "Interview with Beta", "calendar": "personal"}]
+        self.assertEqual(self.starts(self.av.free_slots(10, now=self.now, rules=self.rules, events=events), 9), [])
+        one = events[:1]
+        self.assertTrue(self.starts(self.av.free_slots(10, now=self.now, rules=self.rules, events=one), 9))
+
+    def test_travel_time_before_university_events(self):
+        # Parcial a las 17:00: las 2 h anteriores (más margen) no se ofrecen; con otro título, sí.
+        event = {"start": "2026-12-09T17:00:00-03:00", "end": "2026-12-09T19:00:00-03:00", "title": "Parcial de Sistemas Operativos", "calendar": "personal"}
+        starts = self.starts(self.av.free_slots(10, now=self.now, rules=self.rules, events=[event]), 9)
+        self.assertNotIn("15:30", starts)
+        self.assertNotIn("15:00", starts)
+        self.assertNotIn("16:00", starts)
+        self.assertIn("13:30", starts)  # 13:30 a 14:15 queda antes de las 14:45 (17:00 - 2 h - 15 min margen)
+        other = {**event, "title": "Cena con amigos"}
+        starts = self.av.free_slots(10, now=self.now, rules=self.rules, events=[other])
+        self.assertIn("15:00", self.starts(starts, 9))
+        recu = {**event, "title": "RECUPERATORIO de física"}  # sin importar mayúsculas
+        self.assertNotIn("15:00", self.starts(self.av.free_slots(10, now=self.now, rules=self.rules, events=[recu]), 9))
+
+    def test_all_day_does_not_trigger_travel_block(self):
+        event = {"start": "2026-12-09", "end": "2026-12-10", "title": "UTN: Turno de exámenes finales", "calendar": "personal"}
+        self.assertTrue(self.starts(self.av.free_slots(10, now=self.now, rules=self.rules, events=[event]), 9))
+
+    def test_is_free_reasons(self):
+        free, why = self.av.is_free(self.at(9, 10, 15), 45, now=self.now, rules=self.rules, events=[])
+        self.assertTrue(free, why)  # no hace falta que caiga en la grilla de 30 min
+        for day, hour, minute, expected in [(12, 10, 0, "sábado"), (9, 8, 0, "horario"), (9, 17, 30, "horario"),
+                                            (10, 10, 0, "bloqueado"), (8, 16, 30, "bloque fijo"), (7, 10, 0, "aviso")]:
+            free, why = self.av.is_free(self.at(day, hour, minute), 45, now=self.now, rules=self.rules, events=[])
+            self.assertFalse(free)
+            self.assertIn(expected, why)
+        busy = [{"start": "2026-12-09T10:00:00-03:00", "end": "2026-12-09T11:00:00-03:00", "title": "Reunión", "calendar": "ritzy"}]
+        free, why = self.av.is_free(self.at(9, 10, 30), 45, now=self.now, rules=self.rules, events=busy)
+        self.assertFalse(free)
+        self.assertIn("calendario", why)
+
+    def test_unreadable_sources_never_guess(self):
+        with patch.object(self.av, "load_rules", return_value=(None, "no existe la nota")):
+            self.assertEqual(self.av.free_slots(10, now=self.now, events=[]), [])
+            free, why = self.av.is_free(self.at(9, 10), 45, now=self.now, events=[])
+            self.assertFalse(free)
+            self.assertIn("nota", why)
+            self.assertEqual(self.av.slots_or_reason(10, now=self.now, events=[])[1], "no existe la nota")
+        with patch.object(self.av, "load_events", return_value=(None, "no pude leer el calendario")):
+            slots, why = self.av.slots_or_reason(10, now=self.now, rules=self.rules)
+            self.assertEqual(slots, [])
+            self.assertIn("calendario", why)
+            self.assertFalse(self.av.is_free(self.at(9, 10), 45, now=self.now, rules=self.rules)[0])
+
+    def test_load_rules_reads_first_yaml_block(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            note = Path(tmp) / "Disponibilidad.md"
+            note.write_text("# Disponibilidad\n\n```yaml\nzona: America/Argentina/Buenos_Aires\nentrevistas: {dias: [lun], desde: \"09:00\", "
+                            "hasta: \"12:00\", duracion_min: 30}\nfechas_bloqueadas:\n  - {desde: 2026-12-04, hasta: 2026-12-06}\n```\n\n```yaml\notro: 1\n```\n",
+                            encoding="utf-8")
+            rules, why = self.av.load_rules(note)
+            self.assertEqual(why, "")
+            self.assertEqual(rules["entrevistas"]["duracion_min"], 30)
+            self.assertNotIn("otro", rules)
+            self.assertEqual(self.av.load_rules(Path(tmp) / "no-existe.md")[0], None)
+            note.write_text("sin bloque", encoding="utf-8")
+            self.assertIn("yaml", self.av.load_rules(note)[1])
+        from datetime import date
+        # el YAML sin comillas entrega objetos date: también bloquean
+        rules = {**self.rules, "fechas_bloqueadas": [{"desde": date(2026, 12, 8), "hasta": date(2026, 12, 8)}]}
+        self.assertEqual(self.starts(self.av.free_slots(10, now=self.now, rules=rules, events=[]), 8), [])
+
+    def test_slots_text_spreads_days_with_timezone(self):
+        slots = self.av.free_slots(10, now=self.now, rules=self.rules, events=[])
+        text = self.av.slots_text(slots, "es")
+        lines = [x for x in text.splitlines() if x.startswith("- ")]
+        self.assertIn(len(lines), (3, 4))
+        self.assertIn("ART", text)
+        self.assertIn("UTC-3", text)
+        self.assertEqual(len({x.split(",")[0] for x in lines}), len(lines))  # días distintos
+        english = self.av.slots_text(slots, "en")
+        self.assertIn("ART / UTC-3", english)
+        self.assertIn(" to ", english)
+        self.assertRegex(english, r"- (Monday|Tuesday|Wednesday|Thursday|Friday) ")
+        self.assertEqual(self.av.slots_text([], "es"), "")
+        self.assertIn("inicios 09:00 a", self.av.slots_summary(slots))
+
+
+def _mail(sender, auth, reply_to="", thread="t1"):
+    headers = [{"name": "From", "value": sender}]
+    if auth:
+        headers.append({"name": "Authentication-Results", "value": auth})
+    if reply_to:
+        headers.append({"name": "Reply-To", "value": reply_to})
+    return {"id": "m1", "threadId": thread, "payload": {"headers": headers}}
+
+
+class VerifySenderTests(unittest.TestCase):
+    GOOD = "mx.google.com; dkim=pass header.i=@{d} header.s=s1; spf=pass smtp.mailfrom=ana@{d}; dmarc=pass (p=NONE) header.from={d}"
+    APP = {"id": 1, "company": "Acme Robotics", "recipient": "jobs@acme.com", "channel": "email",
+           "sent_at": "2026-11-20T10:00:00+00:00", "thread_id": "t1"}
+
+    def check(self, sender, auth, app=None, reply_to=""):
+        return agent.verify_sender(_mail(sender, auth, reply_to), app or self.APP)
+
+    def test_application_domain_authenticated(self):
+        ok, why = self.check("Ana <ana@acme.com>", self.GOOD.format(d="acme.com"))
+        self.assertTrue(ok, why)
+
+    def test_company_name_in_domain(self):
+        app = {**self.APP, "recipient": "jobs@otra.com"}
+        ok, why = self.check("Ana <ana@acmerobotics.io>", self.GOOD.format(d="acmerobotics.io"), app)
+        self.assertTrue(ok, why)
+
+    def test_known_ats_domain(self):
+        app = {**self.APP, "recipient": "x@otra.com", "company": "Zeta"}
+        ok, why = self.check("Zeta <no-reply@hire.lever.co>", self.GOOD.format(d="hire.lever.co"), app)
+        self.assertTrue(ok, why)
+
+    def test_unrelated_domain_rejected(self):
+        ok, why = self.check("Ana <ana@malicioso.xyz>", self.GOOD.format(d="malicioso.xyz"))
+        self.assertFalse(ok)
+        self.assertIn("malicioso.xyz", why)
+
+    def test_free_mail_is_not_coherent(self):
+        app = {**self.APP, "recipient": "yo@gmail.com", "company": "Gmail Corp"}
+        ok, _ = self.check("Ana <ana@gmail.com>", self.GOOD.format(d="gmail.com"), app)
+        self.assertFalse(ok)
+
+    def test_failed_or_missing_authentication(self):
+        ok, why = self.check("Ana <ana@acme.com>", "mx.google.com; dkim=pass header.i=@acme.com; dmarc=fail header.from=acme.com")
+        self.assertFalse(ok)
+        self.assertIn("DMARC", why)
+        self.assertFalse(self.check("Ana <ana@acme.com>", "")[0])
+        self.assertFalse(self.check("Ana <ana@acme.com>", "mx.google.com; dkim=none; spf=softfail smtp.mailfrom=ana@acme.com")[0])
+        # dkim pass pero de otro dominio: no autentica al From
+        self.assertFalse(self.check("Ana <ana@acme.com>", "mx.google.com; dkim=pass header.i=@spammer.net")[0])
+        # un Authentication-Results falsificado por otro servidor no vale
+        self.assertFalse(self.check("Ana <ana@acme.com>", "evil.example.org; dkim=pass header.i=@acme.com")[0])
+
+    def test_reply_to_must_also_be_coherent(self):
+        ok, why = self.check("Ana <ana@acme.com>", self.GOOD.format(d="acme.com"), reply_to="Ana <ana@captura.xyz>")
+        self.assertFalse(ok)
+        self.assertIn("captura.xyz", why)
+
+    def test_outreach_goes_to_the_human(self):
+        app = {**self.APP, "channel": "inbound", "sent_at": "2026-11-20T10:00:00+00:00"}
+        ok, why = self.check("Ana <ana@agileengineqq.us>", self.GOOD.format(d="agileengineqq.us"), {**app, "company": "AgileEngine"})
+        self.assertFalse(ok)
+        self.assertEqual(why, "outreach sin postulación: verificá que el puesto exista en la web oficial")
+
+    def test_authentication_results_parsing_via_arc(self):
+        message = _mail("Ana <ana@acme.com>", "")
+        message["payload"]["headers"].append({"name": "ARC-Authentication-Results",
+                                              "value": "i=1; mx.google.com; spf=pass smtp.mailfrom=ana@acme.com; dmarc=pass header.from=acme.com"})
+        self.assertTrue(agent.verify_sender(message, self.APP)[0])
+
+
+class PendingReminderTests(unittest.TestCase):
+    def test_reminder_text_lists_everything(self):
+        from datetime import datetime, timezone
+        rows = [{"id": 1, "company": "Acme", "title": "Data Engineer", "thread_id": "abc123", "note": "Entrevista con IA: https://x.test/i",
+                 "first_at": "2026-11-23T15:00:00+00:00", "alert": "abc123:Entrevista con IA"},
+                {"id": 2, "company": "Beta", "title": "", "thread_id": "", "note": "", "first_at": "2026-12-01T12:00:00+00:00",
+                 "alert": "abc:Elegí horario en el link"}]
+        subject, body = agent.reminder_text(rows, datetime(2026, 12, 1, 15, 0, tzinfo=timezone.utc))
+        self.assertEqual(subject, "Pendientes tuyos (2)")
+        self.assertIn("Acme · Data Engineer", body)
+        self.assertIn("Esperando desde 23/11 (8 días)", body)
+        self.assertIn("Entrevista con IA: https://x.test/i", body)
+        self.assertIn("https://mail.google.com/mail/u/0/#all/abc123", body)
+        self.assertIn("Esperando desde 01/12 (0 días)", body)
+        self.assertIn("Elegí horario en el link", body)  # sin nota: sale del texto de la alerta
 
 
 if __name__ == "__main__":

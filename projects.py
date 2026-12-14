@@ -117,15 +117,16 @@ def built_today() -> int:
     return sum(1 for p in _state()["built"] if p["at"][:10] == today)
 
 
-def build(tech: str, cfg: dict) -> dict | None:
-    """Build and publish a prototype for `tech`. Returns the project record or None."""
+def build(tech: str, cfg: dict, force: bool = False) -> dict | None:
+    """Build and publish a prototype for `tech`. Returns the project record or None.
+    force: sin el tope diario (un reclutador preguntó por esa tecnología, 2026-12-11)."""
     s = settings(cfg)
     tech = clean(tech)
     if not s["enabled"] or not tech:
         return None
     if (found := existing(tech)):
         return found
-    if built_today() >= s["max_per_day"]:
+    if not force and built_today() >= s["max_per_day"]:
         return None
     exe = shutil.which("claude")
     if not exe:
@@ -153,10 +154,28 @@ def build(tech: str, cfg: dict) -> dict | None:
     state = _state()
     state["built"].append(record)
     _save(state)
+    _free_disk()
     if not record["ok"] or not record["repo_url"].startswith(f"https://github.com/{_owner()}/"):
         return None
     _add_to_profile(record)
     return record
+
+
+HEAVY_DIRS = (".venv", "venv", "node_modules", ".gradle", "target", "bin/Debug", "obj")
+
+
+def _free_disk() -> None:
+    """Después de publicar, borra lo regenerable (.venv, node_modules...) de los proyectos ya subidos sin cambios
+    pendientes: el 30/11 ocupaban 9 GB y el disco de la VM llegó al 99%."""
+    for repo in WORKDIR.iterdir() if WORKDIR.exists() else []:
+        if not (repo / ".git").exists():
+            continue
+        dirty = subprocess.run(["git", "-C", str(repo), "status", "--porcelain"], capture_output=True, text=True).stdout
+        if dirty.strip():
+            continue
+        for name in HEAVY_DIRS:
+            if (repo / name).is_dir():
+                shutil.rmtree(repo / name, ignore_errors=True)
 
 
 # Línea del perfil antes de la cual se insertan los proyectos nuevos (si no está, van al final)
